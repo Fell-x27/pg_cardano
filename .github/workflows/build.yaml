@@ -21,6 +21,7 @@ jobs:
             runner: ubuntu-24.04-arm
     env:
       BUILD_TARGET: ${{ matrix.os }}
+      BUILD_VARIANT: zig-glibc2.35
     steps: &build_steps
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -32,9 +33,9 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: ${{ env.BUILD_TARGET }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          key: ${{ env.BUILD_TARGET }}-${{ env.BUILD_VARIANT }}-cargo-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: |
-            ${{ env.BUILD_TARGET }}-cargo-
+            ${{ env.BUILD_TARGET }}-${{ env.BUILD_VARIANT }}-cargo-
 
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@stable
@@ -52,6 +53,22 @@ jobs:
             libreadline-dev zlib1g-dev flex bison libicu-dev libxml2-dev \
             libxslt-dev libssl-dev libxml2-utils xsltproc \
             pkg-config
+
+      - name: Install Zig
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          zig_version=0.16.0
+          case "${RUNNER_ARCH}" in
+            X64) zig_arch=x86_64 ;;
+            ARM64) zig_arch=aarch64 ;;
+            *) echo "::error::Unsupported runner architecture: ${RUNNER_ARCH}"; exit 1 ;;
+          esac
+          zig_dir="${RUNNER_TEMP}/zig-${zig_version}"
+          mkdir -p "${zig_dir}"
+          curl -sSfL "https://ziglang.org/download/${zig_version}/zig-${zig_arch}-linux-${zig_version}.tar.xz" | tar -xJ --strip-components=1 -C "${zig_dir}"
+          echo "${zig_dir}" >> "${GITHUB_PATH}"
+          "${zig_dir}/zig" version
 
       - name: Install macOS build tools and libraries
         if: runner.os == 'macOS'
@@ -96,6 +113,17 @@ jobs:
           CARGO_NET_RETRY: '5'
           CARGO_HTTP_TIMEOUT: '120'
 
+      - name: Install cargo-zigbuild
+        if: runner.os == 'Linux'
+        uses: baptiste0928/cargo-install@v3.5.0
+        with:
+          crate: cargo-zigbuild
+          version: '0.25.1'
+          cache-key: ${{ env.BUILD_TARGET }}-zigbuild
+        env:
+          CARGO_NET_RETRY: '5'
+          CARGO_HTTP_TIMEOUT: '120'
+
       - name: Get ICU version for PostgreSQL cache
         id: icu
         run: |
@@ -132,6 +160,49 @@ jobs:
           path: *postgres_paths
           key: ${{ steps.postgres.outputs.cache-primary-key }}
 
+      - name: Configure Zig glibc 2.35 build
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          target=$(rustc -vV | awk '/^host:/{print $2}')
+          env_target=${target//-/_}
+          upper_target=${target^^}
+          upper_target=${upper_target//-/_}
+          case "${target}" in
+            x86_64-*) zig_target=x86_64-linux-gnu.2.35 ;;
+            aarch64-*) zig_target=aarch64-linux-gnu.2.35 ;;
+            *) echo "::error::Unsupported target: ${target}"; exit 1 ;;
+          esac
+          wrapper_dir="${RUNNER_TEMP}/zigwrap"
+          mkdir -p "${wrapper_dir}"
+          cat > "${wrapper_dir}/zigcc" <<EOF
+          #!/bin/sh
+          exec cargo-zigbuild zig cc -- -g -fno-sanitize=all -target ${zig_target} "\$@"
+          EOF
+          cat > "${wrapper_dir}/zigcxx" <<EOF
+          #!/bin/sh
+          exec cargo-zigbuild zig c++ -- -g -fno-sanitize=all -target ${zig_target} "\$@"
+          EOF
+          cat > "${wrapper_dir}/zigar" <<'EOF'
+          #!/bin/sh
+          exec cargo-zigbuild zig ar -- "$@"
+          EOF
+          cat > "${wrapper_dir}/zigranlib" <<'EOF'
+          #!/bin/sh
+          exec cargo-zigbuild zig ranlib -- "$@"
+          EOF
+          chmod +x "${wrapper_dir}"/*
+          {
+            echo "CC_${env_target}=${wrapper_dir}/zigcc"
+            echo "CXX_${env_target}=${wrapper_dir}/zigcxx"
+            echo "AR_${env_target}=${wrapper_dir}/zigar"
+            echo "RANLIB_${env_target}=${wrapper_dir}/zigranlib"
+            echo "CARGO_TARGET_${upper_target}_LINKER=${wrapper_dir}/zigcc"
+            echo "RUSTFLAGS=-C linker=${wrapper_dir}/zigcc"
+            echo "CARGO_ZIGBUILD_ZIG_COMMAND=$(command -v zig)"
+            echo "CARGO_ZIGBUILD_ZIG_VERSION=$(zig version)"
+          } >> "${GITHUB_ENV}"
+
       - name: Run compatibility tests (pg15..pg19)
         shell: bash
         run: |
@@ -141,6 +212,17 @@ jobs:
       - name: Build distribution
         shell: bash
         run: bash ./scripts/build.sh
+
+      - name: Verify Linux glibc compatibility
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          max_glibc=$(objdump -T pg_cardano/bin/pg*/pg_cardano.so | grep -o 'GLIBC_[0-9.]*' | sed 's/^GLIBC_//' | sort -Vu | tail -n 1)
+          echo "Highest required glibc symbol version: ${max_glibc}"
+          if ! dpkg --compare-versions "${max_glibc}" le 2.35; then
+            echo "::error::Built pg_cardano libraries require glibc ${max_glibc}; must not exceed 2.35"
+            exit 1
+          fi
 
       - name: Extract version from Cargo.toml
         id: get_version
@@ -171,6 +253,7 @@ jobs:
     continue-on-error: true
     env:
       BUILD_TARGET: macos_amd64
+      BUILD_VARIANT: host
     outputs: &macos_outputs
       artifact_id: ${{ steps.upload.outputs.artifact-id }}
     steps: *build_steps
@@ -180,6 +263,7 @@ jobs:
     continue-on-error: true
     env:
       BUILD_TARGET: macos_arm64
+      BUILD_VARIANT: host
     outputs: *macos_outputs
     steps: *build_steps
 

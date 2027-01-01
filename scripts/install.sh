@@ -144,6 +144,14 @@ fi
 
 [ -d "$BIN_DIR" ] || err_exit "Directory with pre-built extension for PostgreSQL $PG_VERSION not found."
 
+# Fail before copying anything if the prebuilt library cannot load on this system
+if [[ "$OSTYPE" == linux* && -f "$BIN_DIR/pg_cardano.so" ]] && command -v ldd >/dev/null; then
+  ldd_output=$(ldd "$BIN_DIR/pg_cardano.so" 2>&1)
+  if [[ "$ldd_output" == *"not found"* ]]; then
+    err_exit "pg_cardano binary for PostgreSQL $PG_VERSION cannot be loaded on this system: ${ldd_output}"
+  fi
+fi
+
 echo "${BOLD}${GREEN}Found extension directory: $BIN_DIR${RESET}"
 echo "${BOLD}${BLUE}Now copying files to system directories. You may be prompted for your password.${RESET}"
 
