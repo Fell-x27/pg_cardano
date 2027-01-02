@@ -12,16 +12,29 @@ jobs:
   linux:
     name: Build and Test on ${{ matrix.os }}
     runs-on: ${{ matrix.runner }}
+    # Build against glibc 2.35 on both architectures.
+    container: ubuntu:22.04
     strategy:
       matrix:
         include:
           - os: linux_amd64
-            runner: ubuntu-22.04
+            runner: ubuntu-24.04
           - os: linux_arm64
-            runner: ubuntu-22.04-arm
+            runner: ubuntu-24.04-arm
     env:
       BUILD_TARGET: ${{ matrix.os }}
+      CACHE_SUFFIX: -jammy
+      LANG: C.UTF-8
     steps: &build_steps
+      - name: Install Linux dependencies
+        if: runner.os == 'Linux'
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            ca-certificates git zstd libclang-dev clang curl build-essential \
+            libreadline-dev zlib1g-dev flex bison libicu-dev libxml2-dev \
+            libxslt-dev libssl-dev libxml2-utils xsltproc pkg-config
+
       - name: Checkout repository
         uses: actions/checkout@v4
 
@@ -32,26 +45,18 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: ${{ env.BUILD_TARGET }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          key: ${{ env.BUILD_TARGET }}${{ env.CACHE_SUFFIX }}-cargo-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: |
-            ${{ env.BUILD_TARGET }}-cargo-
+            ${{ env.BUILD_TARGET }}${{ env.CACHE_SUFFIX }}-cargo-
 
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
 
       - name: Run transaction decoder tests
         run: |
           cargo test --locked -p cardano-tx-decoder
-
-      - name: Install Linux dependencies
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt update
-          sudo apt install -y \
-            libclang-dev clang curl build-essential \
-            libreadline-dev zlib1g-dev flex bison libicu-dev libxml2-dev \
-            libxslt-dev libssl-dev libxml2-utils xsltproc \
-            pkg-config
 
       - name: Install macOS build tools and libraries
         if: runner.os == 'macOS'
@@ -91,7 +96,7 @@ jobs:
         with:
           crate: cargo-pgrx
           version: '0.20.1'
-          cache-key: ${{ env.BUILD_TARGET }}
+          cache-key: ${{ env.BUILD_TARGET }}${{ env.CACHE_SUFFIX }}
         env:
           CARGO_NET_RETRY: '5'
           CARGO_HTTP_TIMEOUT: '120'
@@ -109,7 +114,7 @@ jobs:
           path: &postgres_paths |
             ~/.pgrx/config.toml
             ~/.pgrx/*/pgrx-install
-          key: ${{ env.BUILD_TARGET }}-pgrx-0.20.1-pg15-19-icu-${{ steps.icu.outputs.version }}
+          key: ${{ env.BUILD_TARGET }}${{ env.CACHE_SUFFIX }}-pgrx-0.20.1-pg15-19-icu-${{ steps.icu.outputs.version }}
 
       - name: Initialize cargo-pgrx
         if: steps.postgres.outputs.cache-hit != 'true'
@@ -136,6 +141,12 @@ jobs:
         shell: bash
         run: |
           export TERM=xterm
+          # PostgreSQL cannot run as root in the Linux job container.
+          if [[ $EUID -eq 0 ]]; then
+            useradd -M -d "$HOME" postgres
+            chown -R postgres "$HOME" target
+            exec runuser -u postgres -- cargo pgrx test all --no-default-features
+          fi
           cargo pgrx test all --no-default-features
 
       - name: Build distribution
